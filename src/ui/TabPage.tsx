@@ -4,7 +4,10 @@ import type * as alphaTab from '@coderline/alphatab';
 import { applyView, useAlphaTab, type DisplayMode, type Layout, type ViewOptions } from '../player/useAlphaTab';
 import { downloadBytes, fileNameFor, summarizeTracks, tabStore } from '../storage/tabs';
 import type { TabRecord } from '../storage/db';
-import { TrackPanel } from './TrackPanel';
+import { TrackPanel, type TrackMix } from './TrackPanel';
+import { SpeedControl } from './SpeedControl';
+import { usePractice } from '../player/usePractice';
+import { formatTime, stepSpeed } from '../player/practice';
 import { Logo } from './Logo';
 
 const ZOOMS = [0.5, 0.6, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2];
@@ -30,6 +33,8 @@ export function TabPage() {
   const [record, setRecord] = useState<TabRecord | null | undefined>(undefined);
   const [selected, setSelected] = useState<number[]>([0]);
   const [showTracks, setShowTracks] = useState(true);
+  const [mix, setMix] = useState<TrackMix[]>([]);
+  const practice = usePractice(api);
 
   useEffect(() => {
     let cancelled = false;
@@ -51,6 +56,20 @@ export function TabPage() {
     localStorage.setItem(VIEW_KEY, JSON.stringify(view));
     if (api?.score) applyView(api, view);
   }, [api, view]);
+
+  useEffect(() => {
+    if (!score) return;
+    setMix(score.tracks.map((t) => ({ mute: t.playbackInfo.isMute, solo: t.playbackInfo.isSolo, volume: 1 })));
+  }, [score]);
+
+  function changeMix(index: number, patch: Partial<TrackMix>) {
+    const track = api?.score?.tracks[index];
+    if (!api || !track) return;
+    setMix((all) => all.map((m, i) => (i === index ? { ...m, ...patch } : m)));
+    if (patch.mute !== undefined) api.changeTrackMute([track], patch.mute);
+    if (patch.solo !== undefined) api.changeTrackSolo([track], patch.solo);
+    if (patch.volume !== undefined) api.changeTrackVolume([track], patch.volume);
+  }
 
   const tracks = useMemo(() => (score ? summarizeTracks(score) : record?.tracks ?? []), [score, record]);
 
@@ -77,22 +96,49 @@ export function TabPage() {
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       const target = e.target as HTMLElement;
-      if (target.closest('input, select, textarea')) return;
+      if (target.closest('input, select, textarea, [contenteditable]')) return;
+      const key = e.key.toLowerCase();
+      const plain = !e.ctrlKey && !e.metaKey && !e.altKey;
+      const current = selected[0] ?? 0;
+      const count = api?.score?.tracks.length ?? 0;
       if (e.key === ' ') {
         e.preventDefault();
         api?.playPause();
       } else if (e.key === 'Backspace') {
         e.preventDefault();
         api?.stop();
-      } else if (e.key.toLowerCase() === 't' && !e.ctrlKey && !e.metaKey) {
+        if (practice.range && api) api.tickPosition = practice.range.startTick;
+      } else if (e.key === 'Escape' && practice.range) {
+        practice.clearRange();
+      } else if (plain && key === 't') {
         setShowTracks((s) => !s);
-      } else if ((e.key === '+' || e.key === '=') && !e.ctrlKey && !e.metaKey) {
+      } else if (plain && key === 'l') {
+        practice.toggleLoop();
+      } else if (plain && key === 'c') {
+        practice.toggleCountIn();
+      } else if (plain && key === 'n') {
+        practice.toggleMetronome();
+      } else if (plain && key === 'm' && count) {
+        changeMix(current, { mute: !mix[current]?.mute });
+      } else if (e.altKey && !e.shiftKey && e.code === 'KeyM' && count) {
+        e.preventDefault();
+        changeMix(current, { solo: !mix[current]?.solo });
+      } else if (plain && e.key === '[') {
+        practice.setSpeed(stepSpeed(practice.speed, -1));
+      } else if (plain && e.key === ']') {
+        practice.setSpeed(stepSpeed(practice.speed, 1));
+      } else if (plain && (e.key === '+' || e.key === '=')) {
         changeZoom(1);
-      } else if (e.key === '-' && !e.ctrlKey && !e.metaKey) {
+      } else if (plain && e.key === '-') {
         changeZoom(-1);
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown') && count) {
+        e.preventDefault();
+        const next = (current + (e.key === 'ArrowDown' ? 1 : -1) + count) % count;
+        showTracksByIndex([next]);
       } else if (e.altKey && e.shiftKey && /^Digit[1-9]$/.test(e.code)) {
+        e.preventDefault();
         const i = Number(e.code.slice(5)) - 1;
-        if (api?.score && i < api.score.tracks.length) showTracksByIndex([i]);
+        if (i < count) showTracksByIndex([i]);
       }
     }
     window.addEventListener('keydown', onKey);
@@ -163,7 +209,13 @@ export function TabPage() {
         >
           {status.playing ? '❚❚' : '▶'}
         </button>
-        <button className="btn icon" onClick={() => api?.stop()} disabled={loadingSound} aria-label="Back to start (Backspace)" title="Back to start (Backspace)">
+        <button
+          className="btn icon"
+          onClick={() => {
+            api?.stop();
+            if (practice.range && api) api.tickPosition = practice.range.startTick;
+          }}
+          disabled={loadingSound} aria-label="Back to start (Backspace)" title="Back to start (Backspace)">
           ⏮
         </button>
         {loadingSound && (
@@ -171,6 +223,35 @@ export function TabPage() {
             Loading sounds {Math.round(status.soundFontProgress * 100)}%
           </span>
         )}
+        <span className="time" aria-label="Position">
+          {formatTime(practice.position.time)} / {formatTime(practice.position.endTime)}
+          <span className="muted"> · bar {practice.position.bar}/{practice.position.bars || score?.masterBars.length || 0}</span>
+        </span>
+        <span className="sep" />
+        <SpeedControl practice={practice} />
+        <button
+          className="btn"
+          aria-pressed={practice.looping}
+          onClick={practice.toggleLoop}
+          title="Loop (L). Drag across bars in the tab to choose what to loop."
+        >
+          ⟳ Loop
+        </button>
+        {practice.range && (
+          <span className="loop-range">
+            Bars {practice.range.firstBar}
+            {practice.range.lastBar !== practice.range.firstBar && `–${practice.range.lastBar}`}
+            <button className="link" onClick={practice.clearRange} aria-label="Clear selection (Esc)" title="Clear selection (Esc)">
+              ✕
+            </button>
+          </span>
+        )}
+        <button className="btn" aria-pressed={practice.countIn} onClick={practice.toggleCountIn} title="Count in one bar before playing (C)">
+          Count-in
+        </button>
+        <button className="btn" aria-pressed={practice.metronome} onClick={practice.toggleMetronome} title="Metronome (N)">
+          Metronome
+        </button>
         <span className="sep" />
         <button className="btn" aria-pressed={showTracks} onClick={() => setShowTracks((s) => !s)} title="Show tracks (T)">
           Tracks
@@ -196,7 +277,14 @@ export function TabPage() {
 
       <div className="workspace">
         {showTracks && (
-          <TrackPanel tracks={tracks} selected={selected} onSelect={selectTrack} onSelectAll={() => showTracksByIndex(tracks.map((_, i) => i))} />
+          <TrackPanel
+            tracks={tracks}
+            mix={mix}
+            selected={selected}
+            onSelect={selectTrack}
+            onSelectAll={() => showTracksByIndex(tracks.map((_, i) => i))}
+            onMix={changeMix}
+          />
         )}
         <div className="score-scroller" ref={scroller}>
           {status.error && <div className="notice error">Couldn't show this tab: {status.error}</div>}
